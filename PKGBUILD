@@ -1,5 +1,5 @@
 pkgname=hermes-desktop
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="A custom Wayland desktop session with the Hermes agent"
 arch=("any")

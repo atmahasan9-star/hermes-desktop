@@ -5,10 +5,13 @@ uses Sway as the compositor and workspace manager, with a Hermes GTK4 dashboard
 as the desktop home. It also provides an OpenAI-compatible chat connection and
 a small local skill registry.
 
-The assistant never executes arbitrary shell commands. Skills are explicit
-Python functions, and the initial skills only read basic system information.
-Chat is sent to the configured endpoint (local Ollama by default); review your
-provider's privacy policy before using a remote endpoint.
+Skills are explicit Python tools. Hermes can inspect visible files in its
+workspace and read UTF-8 project files; it must ask before running any command.
+Commands use an argument list (not a shell string), run in the workspace, and
+have a 60-second timeout. Set `HERMES_WORKSPACE` to choose that directory; it
+defaults to `~/Projects`. Chat and tool results are sent to the configured
+endpoint (local Ollama by default); review your provider's privacy policy
+before using a remote endpoint.
 
 ## Requirements
 

@@ -1,3 +1,4 @@
+import json
 import threading
 
 import gi
@@ -5,18 +6,27 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
 
-from .agent import AgentError, HermesAgent
-from .skills import SKILLS, run_skill
+from .agent import AgentError, AgentResponse, HermesAgent
+from .skills import (
+    SKILLS,
+    SkillError,
+    get_skill,
+    parse_arguments,
+    run_skill,
+    workspace_root,
+)
 
 
 class HermesDesktop(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="io.hermes.desktop")
         self.agent = HermesAgent()
-        self.messages: list[dict[str, str]] = []
+        self.messages: list[dict] = []
+        self.request_in_flight = False
         self.window: Gtk.ApplicationWindow | None = None
         self.transcript: Gtk.TextView | None = None
         self.prompt: Gtk.Entry | None = None
+        self.send_button: Gtk.Button | None = None
         self.status: Gtk.Label | None = None
 
     def do_activate(self):
@@ -53,7 +63,11 @@ class HermesDesktop(Gtk.Application):
         sidebar.set_size_request(230, -1)
         sidebar.add_css_class("sidebar")
         sidebar.append(self._section_label("WORKSPACE"))
-        sidebar.append(Gtk.Label(label="A personal Wayland desktop in progress."))
+        workspace = Gtk.Label(label=str(workspace_root()))
+        workspace.set_xalign(0)
+        workspace.set_wrap(True)
+        workspace.add_css_class("muted")
+        sidebar.append(workspace)
         sidebar.append(self._section_label("BUILT IN"))
         sidebar.append(Gtk.Label(label="Hermes chat\nLocal skills"))
         spacer = Gtk.Box()
@@ -88,7 +102,10 @@ class HermesDesktop(Gtk.Application):
 
         cards = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         cards.append(self._info_card("Agent", "Chat with your configured local or remote model."))
-        cards.append(self._info_card("Skills", f"{len(SKILLS)} built-in read-only skill(s)."))
+        cards.append(self._info_card(
+            "Skills",
+            f"{len(SKILLS)} local tools; command execution requires your approval.",
+        ))
         main.append(cards)
 
         section = Gtk.Label(label="Talk to Hermes")
@@ -110,11 +127,11 @@ class HermesDesktop(Gtk.Application):
         self.prompt.set_placeholder_text("Ask Hermes something...")
         self.prompt.set_hexpand(True)
         self.prompt.connect("activate", self._send_message)
-        send = Gtk.Button(label="Send")
-        send.add_css_class("suggested-action")
-        send.connect("clicked", self._send_message)
+        self.send_button = Gtk.Button(label="Send")
+        self.send_button.add_css_class("suggested-action")
+        self.send_button.connect("clicked", self._send_message)
         composer.append(self.prompt)
-        composer.append(send)
+        composer.append(self.send_button)
         main.append(composer)
 
         skills_heading = Gtk.Label(label="Local skills")
@@ -122,11 +139,11 @@ class HermesDesktop(Gtk.Application):
         skills_heading.add_css_class("section-heading")
         main.append(skills_heading)
         skill_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        for skill in SKILLS:
-            button = Gtk.Button(label=f"Run {skill.name}")
-            button.set_tooltip_text(skill.description)
-            button.connect("clicked", self._run_skill, skill.name)
-            skill_row.append(button)
+        button = Gtk.Button(label="Run system overview")
+        button.set_tooltip_text(SKILLS[0].description)
+        button.connect("clicked", self._run_skill, SKILLS[0].name)
+        skill_row.append(button)
+        skill_row.append(Gtk.Label(label="Project tools are available to Hermes in chat."))
         main.append(skill_row)
         return main
 
@@ -154,6 +171,8 @@ class HermesDesktop(Gtk.Application):
         return card
 
     def _send_message(self, *_args):
+        if self.request_in_flight:
+            return
         assert self.prompt is not None
         text = self.prompt.get_text().strip()
         if not text:
@@ -161,6 +180,8 @@ class HermesDesktop(Gtk.Application):
         self.prompt.set_text("")
         self._append_message("You", text)
         self.messages.append({"role": "user", "content": text})
+        self.request_in_flight = True
+        self._set_busy(True)
         self._set_status("Thinking...")
         threading.Thread(target=self._request_reply, daemon=True).start()
 
@@ -171,18 +192,89 @@ class HermesDesktop(Gtk.Application):
         except AgentError as error:
             GLib.idle_add(self._handle_reply, None, str(error))
 
-    def _handle_reply(self, reply: str | None, error: str | None):
+    def _handle_reply(self, reply: AgentResponse | None, error: str | None):
         if error:
             self._append_message("Hermes", error)
             self._set_status("Provider error")
-        elif reply:
-            self.messages.append({"role": "assistant", "content": reply})
-            self._append_message("Hermes", reply)
+            self.request_in_flight = False
+            self._set_busy(False)
+        elif reply and reply.tool_call:
+            self.messages.append(reply.assistant_message)
+            self._start_tool_call(reply.tool_call)
+        elif reply and reply.text:
+            self.messages.append(reply.assistant_message)
+            self._append_message("Hermes", reply.text)
             self._set_status("Ready")
+            self.request_in_flight = False
+            self._set_busy(False)
         return GLib.SOURCE_REMOVE
 
+    def _start_tool_call(self, tool_call: dict):
+        try:
+            function = tool_call["function"]
+            skill = get_skill(function["name"])
+            arguments = parse_arguments(function["arguments"])
+        except (KeyError, TypeError, SkillError) as error:
+            self._complete_tool(tool_call.get("id", ""), f"Tool request rejected: {error}")
+            return
+
+        if not skill.requires_approval:
+            self._execute_tool(tool_call["id"], skill.name, arguments)
+            return
+
+        if skill.name == "run_workspace_command":
+            detail = f"Arguments:\n{json.dumps(arguments.get('command'), ensure_ascii=False)}"
+        else:
+            detail = json.dumps(arguments, indent=2, ensure_ascii=False)
+        dialog = Gtk.MessageDialog(
+            transient_for=self.window,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text=f"Allow Hermes to run {skill.name}?",
+        )
+        dialog.format_secondary_text(
+            f"Workspace: {workspace_root()}\n"
+            "The process may access any path available to your account. "
+            "Review carefully before allowing it.\n\n"
+            f"{detail}"
+        )
+        dialog.connect("response", self._tool_confirmation_response, tool_call, skill.name, arguments)
+        dialog.present()
+        self._set_status("Waiting for your approval")
+
+    def _tool_confirmation_response(self, dialog, response, tool_call, name, arguments):
+        dialog.destroy()
+        if response == Gtk.ResponseType.YES:
+            self._execute_tool(tool_call["id"], name, arguments)
+        else:
+            self._complete_tool(tool_call["id"], "The user declined to run this command.")
+
+    def _execute_tool(self, call_id: str, name: str, arguments: dict):
+        self._set_status(f"Running {name}...")
+
+        def execute():
+            try:
+                result = run_skill(name, arguments)
+            except (SkillError, OSError) as error:
+                result = f"Skill error: {error}"
+            GLib.idle_add(self._complete_tool, call_id, result)
+
+        threading.Thread(target=execute, daemon=True).start()
+
+    def _complete_tool(self, call_id: str, result: str):
+        self._append_message("Hermes skill result", result)
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call_id, "content": result}
+        )
+        self._set_status("Thinking...")
+        threading.Thread(target=self._request_reply, daemon=True).start()
+
     def _run_skill(self, _button, name: str):
-        result = run_skill(name)
+        try:
+            result = run_skill(name, {})
+        except SkillError as error:
+            result = f"Skill error: {error}"
         self._append_message(f"Skill: {name}", result)
 
     def _append_message(self, sender: str, text: str):
@@ -195,6 +287,12 @@ class HermesDesktop(Gtk.Application):
     def _set_status(self, text: str):
         assert self.status is not None
         self.status.set_text(text)
+
+    def _set_busy(self, busy: bool):
+        assert self.prompt is not None
+        assert self.send_button is not None
+        self.prompt.set_sensitive(not busy)
+        self.send_button.set_sensitive(not busy)
 
     @staticmethod
     def _install_css():
