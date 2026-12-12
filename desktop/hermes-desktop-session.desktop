@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Hermes Desktop
+Comment=Wayland desktop session with the Hermes assistant
+Exec=hermes-desktop-session
+TryExec=hermes-desktop-session
+Type=Application
+DesktopNames=Hermes

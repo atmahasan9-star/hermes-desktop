@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-desktop"
+version = "0.1.0"
+description = "A custom Wayland desktop shell and local agent for Arch Linux"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+hermes-desktop = "hermes_desktop.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

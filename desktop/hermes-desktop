@@ -1,0 +1,3 @@
+#!/bin/sh
+export PYTHONPATH="/usr/lib/hermes-desktop${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python -m hermes_desktop "$@"
